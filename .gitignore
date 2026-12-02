@@ -1,0 +1,18 @@
+# Python cache and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Generated intermediate representation and build output
+build/
+*.ir.json
+
+# IDE/editor files
+.vscode/
+.idea/
+*.swp
+
+# Test tooling
+.pytest_cache/
+.coverage
