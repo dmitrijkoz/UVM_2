@@ -1,6 +1,7 @@
 import argparse
 import sys
 from pathlib import Path
+
 from .assembler import (
     AssemblyError,
     assemble_file,

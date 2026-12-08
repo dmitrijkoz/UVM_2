@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
 from .instructions import INSTRUCTIONS, InstructionSpec
 class AssemblyError(ValueError):
     pass
@@ -29,6 +30,36 @@ class ParsedInstruction:
             "fields": fields,
             "description": self.spec.description,
         }
+def strip_comment(line: str) -> str:
+    return re.split(r"[#;]", line, maxsplit=1)[0].strip()
+def tokenize_instruction(line: str, line_number: int) -> list[str]:
+    source = strip_comment(line)
+    if not source:
+        raise AssemblyError(f"Строка {line_number}: пустая команда.")
+    return [part for part in re.split(r"[\s,]+", source) if part]
+def resolve_instruction(token: str, line_number: int) -> InstructionSpec:
+    spec = INSTRUCTIONS.get(token.upper())
+    if spec is None:
+        known = ", ".join(INSTRUCTIONS)
+        raise AssemblyError(
+            f"Строка {line_number}: неизвестная команда '{token}'. "
+            f"Поддерживаются: {known}."
+        )
+    return spec
+def validate_operand_count(
+    tokens: list[str], spec: InstructionSpec, line_number: int
+) -> None:
+    expected_count = 1 + int(spec.operand_bits is not None)
+    if len(tokens) == expected_count:
+        return
+    if spec.operand_bits is None:
+        requirement = "команда не принимает операнд"
+    else:
+        requirement = "требуется ровно один операнд"
+    raise AssemblyError(
+        f"Строка {line_number}: неверное число аргументов для "
+        f"{spec.mnemonic}: {requirement}."
+    )
 def parse_integer(token: str, line_number: int) -> int:
     try:
         return int(token, 0)
@@ -37,45 +68,30 @@ def parse_integer(token: str, line_number: int) -> int:
             f"Строка {line_number}: '{token}' не является целым числом. "
             "Допустимы десятичная и шестнадцатеричная записи (0x...)."
         ) from exc
+def parse_operand(
+    tokens: list[str], spec: InstructionSpec, line_number: int
+) -> int | None:
+    if spec.operand_bits is None:
+        return None
+    operand = parse_integer(tokens[1], line_number)
+    maximum = (1 << spec.operand_bits) - 1
+    if 0 <= operand <= maximum:
+        return operand
+    raise AssemblyError(
+        f"Строка {line_number}: операнд команды {spec.mnemonic} "
+        f"должен находиться в диапазоне 0..{maximum} "
+        f"(поле B занимает {spec.operand_bits} бит)."
+    )
 def parse_instruction(line: str, line_number: int) -> ParsedInstruction:
-    source = re.split(r"[#;]", line, maxsplit=1)[0].strip()
-    if not source:
-        raise AssemblyError(f"Строка {line_number}: пустая команда.")
-    tokens = [part for part in re.split(r"[\s,]+", source) if part]
-    mnemonic = tokens[0].upper()
-    spec = INSTRUCTIONS.get(mnemonic)
-    if spec is None:
-        known = ", ".join(INSTRUCTIONS)
-        raise AssemblyError(
-            f"Строка {line_number}: неизвестная команда '{tokens[0]}'. "
-            f"Поддерживаются: {known}."
-        )
-    expected_count = 1 if spec.operand_bits is None else 2
-    if len(tokens) != expected_count:
-        if spec.operand_bits is None:
-            requirement = "команда не принимает операнд"
-        else:
-            requirement = "требуется ровно один операнд"
-        raise AssemblyError(
-            f"Строка {line_number}: неверное число аргументов для "
-            f"{spec.mnemonic}: {requirement}."
-        )
-    operand: int | None = None
-    if spec.operand_bits is not None:
-        operand = parse_integer(tokens[1], line_number)
-        assert spec.operand_max is not None
-        if not 0 <= operand <= spec.operand_max:
-            raise AssemblyError(
-                f"Строка {line_number}: операнд команды {spec.mnemonic} "
-                f"должен находиться в диапазоне 0..{spec.operand_max} "
-                f"(поле B занимает {spec.operand_bits} бит)."
-            )
+    tokens = tokenize_instruction(line, line_number)
+    spec = resolve_instruction(tokens[0], line_number)
+    validate_operand_count(tokens, spec, line_number)
+    operand = parse_operand(tokens, spec, line_number)
     return ParsedInstruction(spec, operand, line_number)
 def assemble_text(source: str) -> list[ParsedInstruction]:
-    instructions: list[ParsedInstruction] = []
+    instructions = []
     for line_number, line in enumerate(source.splitlines(), start=1):
-        content = re.split(r"[#;]", line, maxsplit=1)[0].strip()
-        if content:
+        if strip_comment(line):
             instructions.append(parse_instruction(line, line_number))
     if not instructions:
         raise AssemblyError("Исходный файл не содержит ни одной команды.")
@@ -108,6 +124,29 @@ def write_ir(ir: dict[str, Any], output_path: Path) -> None:
             f"Не удалось записать промежуточное представление "
             f"в '{output_path}': {exc}"
         ) from exc
+def format_instruction_ir(
+    index: int, instruction: ParsedInstruction
+) -> list[str]:
+    lines = [
+        f"[{index}] {instruction.spec.mnemonic} "
+        f"(размер: {instruction.spec.size_bytes} байт)",
+        f"    A = {instruction.spec.code_a} (биты 0–2)",
+    ]
+    if instruction.spec.operand_bits is None:
+        lines.append("    Поле B отсутствует")
+        return lines
+    assert instruction.operand is not None
+    last_bit = instruction.spec.operand_bits + 2
+    lines.append(f"    B = {instruction.operand} (биты 3–{last_bit})")
+    return lines
+def format_ir(instructions: list[ParsedInstruction]) -> str:
+    lines = [
+        "ПРОМЕЖУТОЧНОЕ ПРЕДСТАВЛЕНИЕ — ВАРИАНТ 10",
+        "=" * 48,
+    ]
+    for index, instruction in enumerate(instructions, start=1):
+        lines.extend(format_instruction_ir(index, instruction))
+    return "\n".join(lines)
 def encode_instruction(instruction: ParsedInstruction) -> bytes:
     encoded_value = instruction.spec.code_a
     if instruction.spec.operand_bits is not None:
@@ -136,36 +175,16 @@ def write_binary(machine_code: bytes, output_path: Path) -> None:
         raise AssemblyError(
             f"Не удалось записать двоичный файл '{output_path}': {exc}"
         ) from exc
-def format_ir(instructions: list[ParsedInstruction]) -> str:
-    lines = [
-        "ПРОМЕЖУТОЧНОЕ ПРЕДСТАВЛЕНИЕ — ВАРИАНТ 10",
-        "=" * 48,
-    ]
-    for index, instruction in enumerate(instructions, start=1):
-        lines.append(
-            f"[{index}] {instruction.spec.mnemonic} "
-            f"(размер: {instruction.spec.size_bytes} байт)"
-        )
-        lines.append(f"    A = {instruction.spec.code_a} (биты 0–2)")
-        if instruction.spec.operand_bits is not None:
-            assert instruction.operand is not None
-            last_bit = instruction.spec.operand_bits + 2
-            lines.append(
-                f"    B = {instruction.operand} (биты 3–{last_bit})"
-            )
-        else:
-            lines.append("    Поле B отсутствует")
-    return "\n".join(lines)
+def format_instruction_bytes(
+    index: int, instruction: ParsedInstruction
+) -> str:
+    byte_values = encode_instruction(instruction)
+    formatted_bytes = ", ".join(
+        f"0x{value:02X}" for value in byte_values
+    )
+    return f"[{index}] {instruction.spec.mnemonic}: {formatted_bytes}"
 def format_machine_code(instructions: list[ParsedInstruction]) -> str:
-    """Format encoded instructions as hexadecimal byte sequences."""
-
     lines = ["МАШИННЫЙ КОД — ВАРИАНТ 10", "=" * 32]
     for index, instruction in enumerate(instructions, start=1):
-        byte_values = encode_instruction(instruction)
-        formatted_bytes = ", ".join(
-            f"0x{value:02X}" for value in byte_values
-        )
-        lines.append(
-            f"[{index}] {instruction.spec.mnemonic}: {formatted_bytes}"
-        )
+        lines.append(format_instruction_bytes(index, instruction))
     return "\n".join(lines)

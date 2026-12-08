@@ -1,5 +1,6 @@
 import unittest
 from pathlib import Path
+
 from src.assembler import assemble_file, build_ir, encode_program
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_BYTES = bytes(
